@@ -86,7 +86,6 @@ class CarState(CarStateBase):
     ret.gasPressed = cp_kcan.vl["Acceleration"]["accelerator"] > 0
 
     # Brake pedal
-    ret.brake = 0
     ret.brakePressed = cp_kcan.vl["Brake"]["brake_pedal"] > 0
 
     ret.vEgoRaw = cp.vl["vehicle_speed"]["veh_speed"] * CV.KPH_TO_MS

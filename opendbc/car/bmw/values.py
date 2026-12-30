@@ -3,12 +3,11 @@ from dataclasses import dataclass, field
 from opendbc.car.docs_definitions import CarDocs
 
 from opendbc.car import ACCELERATION_DUE_TO_GRAVITY, Bus, CarSpecs, DbcDict, PlatformConfig, Platforms
-from opendbc.car.lateral import AngleSteeringLimits, ISO_LATERAL_ACCEL
+from opendbc.car.lateral import AngleSteeringLimitsVM, ISO_LATERAL_ACCEL
 
 
 @dataclass(frozen=True, kw_only=True)
 class BMWCarSpecs(CarSpecs):
-  mass: float
   wheelbase: float
   steerRatio: float
   centerToFrontRatio: float
@@ -29,7 +28,6 @@ class CAR(Platforms):
   BMW_G30 = BMWSP2018PlatformConfig(
     [BMWCarDocs(name="BMW 5 Series (G30)")],
     BMWCarSpecs(
-      mass=2000.,
       wheelbase=3.105,
       steerRatio=16.3,
       centerToFrontRatio=0.5,
@@ -41,7 +39,6 @@ class CAR(Platforms):
   BMW_G26_I4 = BMWSP2018PlatformConfig(
     [BMWCarDocs(name="BMW i4 (G26)")],
     BMWCarSpecs(
-      mass=2125.,
       wheelbase=2.856,
       steerRatio=15.0,
       centerToFrontRatio=0.54,
@@ -57,7 +54,7 @@ STEER_THRESHOLD = 1.0
 
 # Lateral limits and controller parameters for BMW angle control
 class CarControllerParams:
-  ANGLE_LIMITS: AngleSteeringLimits = AngleSteeringLimits(
+  ANGLE_LIMITS: AngleSteeringLimitsVM = AngleSteeringLimitsVM(
     360,  # deg
 
     # # UP: Steering INTO a curve (slightly smoothed to prevent jerk faults)
@@ -66,9 +63,6 @@ class CarControllerParams:
 
     # # DOWN: Returning to CENTER (allowed to move faster)
     # ([0., 5., 25.], [3.5, 2.5, 0.5]),
-
-    ([], []),
-    ([], []),
 
     # Vehicle model-based limits (accounting for ~6% road bank)
     MAX_LATERAL_ACCEL=ISO_LATERAL_ACCEL + (ACCELERATION_DUE_TO_GRAVITY * 0.06),
