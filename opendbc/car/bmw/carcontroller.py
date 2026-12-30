@@ -110,6 +110,7 @@ class CarController(CarControllerBase):
     self.apply_angle_last = 0.0
     self.frame = 0
     self.filtered_rate = 0.
+    self.rate_ref_last = None
 
     # Vehicle model for angle limiting (use BMW CP)
     self.VM = VehicleModel(CP)
@@ -127,6 +128,13 @@ class CarController(CarControllerBase):
   def _acc_cnt(self):
     self.cnt = (self.cnt + 1) % 16
     return self.cnt
+
+  def _steer_rate_scale(self):
+    P = self.params
+    if P.STEER_RATE_AB_TEST:
+      slot = int(self.frame * DT_CTRL // P.STEER_RATE_AB_PERIOD)
+      return P.STEER_RATE_AB_SCALES[slot % len(P.STEER_RATE_AB_SCALES)]
+    return P.STEER_RATE_SCALE
 
   def _acc_cycle(self):
     self.cycle = (self.cycle + 1) % 4
@@ -232,6 +240,7 @@ class CarController(CarControllerBase):
       # start the next engagement from where the wheel is, whatever the frame parity
       self.apply_angle_last = float(CS.out.steeringAngleDeg)
       self.filtered_rate = 0.
+      self.rate_ref_last = None
       self.angle_trim.reset()
 
     # Rate limiting runs at the transmit cadence, NOT every frame.
@@ -243,8 +252,11 @@ class CarController(CarControllerBase):
     # the EPS hand control back to the driver (driver_steering_active -> 254),
     # which surfaces as a spurious "Steering Assist Temporarily Unavailable".
     if transmit and lat_active:
+      # the car turns less per wheel degree than the vehicle model predicts at city
+      # speeds; see VEHICLE_GAIN_BP/V
+      veh_gain = float(np.interp(CS.out.vEgo, P.VEHICLE_GAIN_BP, P.VEHICLE_GAIN_V))
       desired_wheel_angle = apply_steer_angle_limits_vm(
-          desired_wheel_angle,
+          desired_wheel_angle * veh_gain,
           self.apply_angle_last,
           CS.out.vEgoRaw,
           CS.out.steeringAngleDeg,
@@ -252,14 +264,6 @@ class CarController(CarControllerBase):
           CarControllerParams,
           self.VM
       )
-
-      # delta now spans DT_CTRL * STEER_STEP, so convert to deg/s with that period
-      # to keep this feedforward at the same physical scale as before
-      angle_rate = (desired_wheel_angle - self.apply_angle_last) / (DT_CTRL * P.STEER_STEP) * 0.45
-
-      dt = DT_CTRL * P.STEER_STEP
-      alpha = dt / (P.STEER_RATE_FILTER_TC + dt)
-      self.filtered_rate = (alpha * angle_rate) + ((1.0 - alpha) * self.filtered_rate)
 
       self.apply_angle_last = desired_wheel_angle
     else:
@@ -298,6 +302,15 @@ class CarController(CarControllerBase):
         # the forward path at ~1.0. See EPS_GAIN_BP/V in values.py for the measurements.
         eps_gain = float(np.interp(CS.out.vEgo, P.EPS_GAIN_BP, P.EPS_GAIN_V))
         eps_angle_req = eps_target / eps_gain
+
+        # STEER RATE: like the stock SAS, the rate of the EPS-domain target, before the
+        # trim and deadband terms, smoothed. See STEER_RATE_* in values.py.
+        if lat_active:
+          dt = DT_CTRL * P.STEER_STEP
+          if self.rate_ref_last is not None:
+            raw_rate = (eps_angle_req - self.rate_ref_last) / dt * self._steer_rate_scale()
+            self.filtered_rate += dt / (P.STEER_RATE_FILTER_TC + dt) * (raw_rate - self.filtered_rate)
+          self.rate_ref_last = eps_angle_req
 
         # DEADBAND FEEDFORWARD + WHEEL ANGLE FEEDBACK TRIM
         if lat_active:

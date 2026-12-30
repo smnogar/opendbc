@@ -83,8 +83,11 @@ class CarControllerParams:
   # as often halves its average age (~5 ms instead of ~10) and leaves a spare frame per
   # slot if one arrives late.
   STEER_STEP = 1
-  # time constant of the low-pass on the steer rate field; was alpha = 0.5 per frame at 50 Hz
-  STEER_RATE_FILTER_TC = 0.02  # s
+  # time constant of the low-pass on the steer rate field. The target is the 20 Hz model
+  # output held at 100 Hz, so its raw derivative is mostly spikes: at 0.02 s the field had
+  # an autocorrelation of 0.13 at 100 ms vs 0.81 for the stock SAS. 0.1 s gives ~0.5 for
+  # ~80 ms of lag.
+  STEER_RATE_FILTER_TC = 0.1  # s
 
   # reduce steering torque on highway for easier driver intervention. Not sure
   # how much of a difference this actually makes.
@@ -137,13 +140,64 @@ class CarControllerParams:
 
   # Deadband feedforward: push the request past the deadband on the side the target is
   # moving toward. The integrator alone cannot follow it, since the error flips sign on
-  # every reversal. 0.6x the measured half-width; in simulation against the identified
-  # EPS model it stayed beneficial with the real deadband anywhere from 0.5x to 1.5x.
-  # Latching on the measured angle error instead was worse: it sees the deadband too late.
-  DEADBAND_BP = [4.5, 7.5, 10.5, 13.5, 17.5, 22.5]       # m/s
-  DEADBAND_V  = [0.69, 0.35, 0.23, 0.23, 0.11, 0.11]     # deg, request units
-  DEADBAND_HYST = 0.05       # deg of wheel motion before the latched direction flips
-  DEADBAND_SLEW = 2.         # deg/s
+  # every reversal. Latching on the measured angle error instead was worse: it sees the
+  # deadband too late.
+  # Backlash half-width between steering_angle_req and the EPS angle, fitted on the
+  # 2026-11-21/22 drives (backlash + dead time + first-order lag model, 2.1 h engaged):
+  #   1.25 @ 3-6 m/s, 0.99 @ 6-9, 0.64 @ 9-13, 0.51 @ 13-18, 0.38 @ 18-24, 0.30 @ 24-32, 0.27 @ 32-40
+  # The October table (0.6x of a narrower estimate) only filled 30-55% of that, leaving
+  # ~0.5 deg of effective deadband below 13 m/s. Now 0.7x of the measured width below
+  # 13 m/s and 0.6x above, where the fit is least certain. Replaying the logged targets
+  # through the identified model, this cut tracking error 28-38% at every speed; it is
+  # still better than the old table if the real deadband is 0.8x-1.3x of the fit, and
+  # 7-15% worse above 13 m/s only if it is as small as 0.6x.
+  # A 2 deg/s slew took ~0.7 s to cross the deadband after each reversal at low speed,
+  # which is itself lag; 5 deg/s takes ~0.35 s. Hysteresis 0.1 keeps target noise at
+  # low speed from flipping the latch.
+  DEADBAND_BP = [4.5, 7.5, 11., 15.5, 21., 28., 36.]           # m/s
+  DEADBAND_V  = [0.88, 0.69, 0.45, 0.33, 0.24, 0.18, 0.16]     # deg, request units
+  DEADBAND_HYST = 0.1        # deg of wheel motion before the latched direction flips
+  DEADBAND_SLEW = 5.         # deg/s
+
+  # --- Vehicle response compensation (wheel angle -> curvature) ---
+  # Steady-state yaw-rate curvature / vehicle-model curvature of the measured wheel angle,
+  # using the live paramsd steer ratio and stiffness (2026-11-21/22, all 5 drives agree):
+  #   0.92 @ 3-6 m/s, 0.93 @ 6-9, 0.96 @ 9-13, 0.975 @ 13-18, 0.99 @ 18-24, 1.00 above 24
+  # Those drives ran paramsd with MIN_ACTIVE_SPEED = 8 m/s, so its fit was dominated by
+  # highway data and the model asked for ~8% too little wheel angle at city speeds and
+  # 2-4% too little at 9-18 m/s. Through a 15-20 m/s curve the car delivered 4-5% less
+  # curvature than requested, worst on the exit, which integrates to the ~0.3 m outward
+  # drift measured in the 3 s after the apex. The wheel angle itself tracks to ~2-4%.
+  # paramsd is now back at MIN_ACTIVE_SPEED = 1 m/s. Replaying its learner offline on the
+  # same drives with that setting, the shortfall becomes
+  #   0.968 @ 3-6 and 6-9 m/s, 0.974 @ 9-13, 0.981 @ 13-18, 0.999 @ 18-24, 1.00 above
+  # and this table covers what is left. Calibrated for MIN_ACTIVE_SPEED = 1: going back to
+  # 8 needs the old values [1.08, 1.075, 1.035, 1.025, 1.007, 1.0].
+  # The shortfall grows as paramsd's sR drops (worst on the 13.1 sR highway drive),
+  # so re-check this table if the learned ratio moves a lot.
+  VEHICLE_GAIN_BP = [4.5, 7.5, 11., 15.5, 21., 26.]      # m/s
+  VEHICLE_GAIN_V  = [1.033, 1.033, 1.027, 1.019, 1.001, 1.0]
+
+  # --- Steer rate field (ACC maybe_steer_req_rate) ---
+  # Calibrated against the stock SAS on the can-695 drive (11 min of stock lane keeping,
+  # 10-30 m/s). Over 0.5 s windows the stock steering_angle_req moved 1.08-1.25x
+  # (forward fit) to 1.47-1.51x (reverse fit) the integral of its rate field. So in the
+  # DBC units the stock field is ~0.7-0.9x the rate of its own angle request, in the same
+  # (EPS request) domain, and it is smooth. Like ours, it leaves out part of the request
+  # (corr 0.85), presumably a feedback term.
+  # The old scheme sent 0.45x the rate of the *wheel* target: by the same statistic the
+  # request moved 1.9-2.6x its integrated rate, i.e. ~55-65% of what stock would send,
+  # and nearly all of it was frame-to-frame noise.
+  # Now: STEER_RATE_SCALE x the rate of the EPS-domain target (after VSS and EPS_GAIN,
+  # before trim and deadband), which reproduces the stock ratio.
+  # Still unknown: whether the EPS uses the field. The STEER_RATE_AB_TEST below answers it.
+  STEER_RATE_SCALE = 0.85
+  # A/B test: alternate the scale every STEER_RATE_AB_PERIOD seconds. With the scale
+  # interleaved, comparing request -> EPS angle response between the two shows whether
+  # the EPS uses the field. 0.45 here is about the old highway level. Off by default.
+  STEER_RATE_AB_TEST = False
+  STEER_RATE_AB_SCALES = (0.45, 0.85)
+  STEER_RATE_AB_PERIOD = 20.  # s
 
   # --- EPS handback recovery ---
   # target_steering_torque.eps_state
@@ -172,18 +226,41 @@ class CarControllerParams:
   VSS_ANGLE_DEG = np.array([0.0, 1.0, 5.0, 10.0, 30.0, 60.0, 90.0, 180.0, 360.0])
   VSS_ANGLE_RAD = VSS_ANGLE_DEG * np.pi / 180.0
 
-  # slower response (hand crafted)
+  # Wheel -> EPS (rack) compression, used two ways: the carcontroller multiplies the wheel
+  # target by ratio/ratio[0] to get the EPS request, and the vehicle model divides the
+  # learned sR by it (slower overall steering toward lock).
+  # Measured 2026-11-22: (EPS angle - zero offset) / KCAN wheel angle, quasi-static
+  # (|rate| < 30 deg/s) below 10 m/s, from the 2026-11-21/22 drives plus the can-695 stock
+  # drive: 1.00-1.01 out to ~150 deg, then 0.98 @ 150-250, 0.95 @ 250-350, 0.90 @ 350-480
+  # (only 30-220 samples per bin above 40 deg, and rack compliance may inflate mid-angle
+  # readings slightly). The old hand-crafted table below compressed from the start:
+  # 1-2% too much at 10-40 deg and 4-6% at 80-350. openpilot spends 99.97% of engaged
+  # time under 20 deg, where the difference is <1% and the trim loop removes it in steady
+  # state, so this barely changes driving.
   VSS_RATIO = np.array([
     14.100,
-    14.091,
-    14.073,
-    14.050,
-    13.978,
-    13.840,
-    13.641,
-    13.160,
-    12.292,
+    14.100,
+    14.100,
+    14.100,
+    14.100,
+    14.100,
+    14.100,
+    13.874,
+    13.040,
   ])
+
+  # old hand-crafted table ("slower response")
+  # VSS_RATIO = np.array([
+  #   14.100,
+  #   14.091,
+  #   14.073,
+  #   14.050,
+  #   13.978,
+  #   13.840,
+  #   13.641,
+  #   13.160,
+  #   12.292,
+  # ])
 
   # actually measured
   # VSS_RATIO = np.array([

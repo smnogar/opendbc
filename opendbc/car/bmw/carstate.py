@@ -5,6 +5,8 @@ from opendbc.car.interfaces import CarStateBase
 from opendbc.car.carlog import carlog
 from opendbc.car.bmw.values import STEER_THRESHOLD
 
+WHEEL_RATE_FILTER_TC = 0.04  # s
+
 class CarState(CarStateBase):
   def __init__(self, CP: structs.CarParams):
     super().__init__(CP)
@@ -12,6 +14,10 @@ class CarState(CarStateBase):
     # EPS-side signals used by the carcontroller trim loop and handback recovery
     self.eps_angle = 0.
     self.eps_state = 0
+    # steering wheel rate, differentiated from the KCAN angle on each new frame (~50 Hz)
+    self.wheel_angle_ts = 0
+    self.wheel_angle_last = 0.
+    self.wheel_rate = 0.
 
   @staticmethod
   def get_can_parsers(CP):
@@ -99,7 +105,19 @@ class CarState(CarStateBase):
     ret.steeringAngleDeg = steering_wheel_angle
     ret.steeringAngleOffsetDeg = eps_angle - steering_wheel_angle
 
-    ret.steeringRateDeg = cp.vl["EPS_Angle"]["maybe_eps_rate"]
+    # EPS_Angle.maybe_eps_rate is not the wheel rate: on the 2026-11 drives it correlated
+    # only 0.3-0.4 with d(angle)/dt, at ~1/30 the magnitude and lagging up to 250 ms
+    ts = cp_kcan.ts_nanos["dsc_steering"]["maybe_steer_raw"]
+    if ts != self.wheel_angle_ts:
+      dt = (ts - self.wheel_angle_ts) * 1e-9
+      if self.wheel_angle_ts and 0. < dt < 0.1:
+        alpha = dt / (WHEEL_RATE_FILTER_TC + dt)
+        self.wheel_rate += alpha * ((steering_wheel_angle - self.wheel_angle_last) / dt - self.wheel_rate)
+      else:
+        self.wheel_rate = 0.
+      self.wheel_angle_ts = ts
+      self.wheel_angle_last = steering_wheel_angle
+    ret.steeringRateDeg = self.wheel_rate
 
     ret.standstill = ret.vEgoRaw < 0.01
 

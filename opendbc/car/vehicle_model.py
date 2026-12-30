@@ -66,8 +66,13 @@ class VehicleModel:
 
     # return actual_ratio
 
-    # use ratio and learned SR
-    return float(self.sR * actual_ratio / self.lut_ratio[0])
+    # use ratio and learned SR.
+    # The BMW table is the wheel -> rack (EPS angle) compression: the rack moves less per
+    # wheel degree toward lock, so the overall steering ratio gets *slower* there. The
+    # 2026-11-22 yaw data agrees: kinematic overall ratio 14.6 near center, 15.6 @ ~200 deg,
+    # 16.7 @ ~415 deg. Dividing by the compression gives that direction; multiplying (the
+    # old form) made the model think steering got quicker toward lock.
+    return float(self.sR * self.lut_ratio[0] / actual_ratio)
 
   def steady_state_sol(self, sa: float, u: float, roll: float) -> np.ndarray:
     """Returns the steady state solution.
